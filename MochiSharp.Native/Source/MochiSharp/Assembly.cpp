@@ -97,6 +97,9 @@ namespace mochi
         if (m_Host != nullptr && m_ContextId != -1)
         {
             m_Host->UnloadAssemblyLoadContext(*this);
+
+            m_ContextId = -1;
+            m_Host = nullptr;
         }
     }
 

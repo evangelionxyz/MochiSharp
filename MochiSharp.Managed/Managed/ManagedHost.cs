@@ -8,11 +8,11 @@ public enum MessageLevel { Trace = 1, Info = 2, Warning = 4, Error = 8 }
 
 public static class ManagedHost
 {
-    private static unsafe delegate*<NativeString, void> s_ExceptionCallback;
-    private static unsafe delegate*<NativeString, MessageLevel, void> s_MessageCallback;
+    private static unsafe delegate* unmanaged[Cdecl]<NativeString, void> s_ExceptionCallback;
+    private static unsafe delegate* unmanaged[Cdecl]<NativeString, MessageLevel, void> s_MessageCallback;
 
     [UnmanagedCallersOnly]
-    private static unsafe void Initialize(delegate*<NativeString, MessageLevel, void> messageCallback, delegate*<NativeString, void> exceptionCallback)
+    private static unsafe void Initialize(delegate* unmanaged[Cdecl]<NativeString, MessageLevel, void> messageCallback, delegate* unmanaged[Cdecl]<NativeString, void> exceptionCallback)
     {
         s_ExceptionCallback = exceptionCallback;
         s_MessageCallback = messageCallback;
