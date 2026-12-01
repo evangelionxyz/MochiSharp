@@ -24,8 +24,10 @@ namespace mochi
     struct CoreCLRFunctions
     {
         hostfxr_set_error_writer_fn SetHostFXRErrorWriter = nullptr;
+        hostfxr_get_runtime_property_value_fn GetRuntimePropertyValue = nullptr;
         hostfxr_set_runtime_property_value_fn SetRuntimePropertyValue = nullptr;
         hostfxr_initialize_for_runtime_config_fn InitHostFXRForRuntimeConfig = nullptr;
+        hostfxr_initialize_for_dotnet_command_line_fn InitHostFXRForCommandLine = nullptr;
         hostfxr_get_runtime_delegate_fn GetRuntimeDelegate = nullptr;
         hostfxr_close_fn CloseHostFXR = nullptr;
         load_assembly_and_get_function_pointer_fn GetManagedFunctionPtr = nullptr;
@@ -204,8 +206,10 @@ namespace mochi
 
         // Load CoreCLR functions
         s_CoreCLRFunctions.SetHostFXRErrorWriter = LoadFunctionPtr<hostfxr_set_error_writer_fn>(libraryHandle, "hostfxr_set_error_writer");
+        s_CoreCLRFunctions.GetRuntimePropertyValue = LoadFunctionPtr<hostfxr_get_runtime_property_value_fn>(libraryHandle, "hostfxr_get_runtime_property_value");
         s_CoreCLRFunctions.SetRuntimePropertyValue = LoadFunctionPtr<hostfxr_set_runtime_property_value_fn>(libraryHandle, "hostfxr_set_runtime_property_value");
         s_CoreCLRFunctions.InitHostFXRForRuntimeConfig = LoadFunctionPtr<hostfxr_initialize_for_runtime_config_fn>(libraryHandle, "hostfxr_initialize_for_runtime_config");
+        s_CoreCLRFunctions.InitHostFXRForCommandLine = LoadFunctionPtr<hostfxr_initialize_for_dotnet_command_line_fn>(libraryHandle, "hostfxr_initialize_for_dotnet_command_line");
         s_CoreCLRFunctions.GetRuntimeDelegate = LoadFunctionPtr<hostfxr_get_runtime_delegate_fn>(libraryHandle, "hostfxr_get_runtime_delegate");
         s_CoreCLRFunctions.CloseHostFXR = LoadFunctionPtr<hostfxr_close_fn>(libraryHandle, "hostfxr_close");
 
@@ -227,6 +231,26 @@ namespace mochi
             hostfxr_initialize_parameters initParams{};
             initParams.size = sizeof(hostfxr_initialize_parameters);
             std::filesystem::path hostPathFs = std::filesystem::path(m_Settings.MochiSharpDirectory) / "MochiSharp.Managed.dll";
+#ifdef __ANDROID__
+            if (const char *nativeLibDir = std::getenv("IGNITE_NATIVE_LIB_DIR"); nativeLibDir && nativeLibDir[0] != '\0')
+            {
+                std::error_code ec;
+                std::filesystem::path nativeDirPath(nativeLibDir);
+                std::filesystem::path appDirPath(m_Settings.MochiSharpDirectory);
+                for (const auto &entry : std::filesystem::directory_iterator(nativeDirPath, ec))
+                {
+                    if (!entry.is_regular_file(ec) && !entry.is_symlink(ec))
+                        continue;
+                    auto filename = entry.path().filename();
+                    if (filename.extension() == ".so" && filename != "libignite_runtime.so")
+                    {
+                        std::filesystem::path linkPath = appDirPath / filename;
+                        std::filesystem::remove(linkPath, ec);
+                        std::filesystem::create_symlink(entry.path(), linkPath, ec);
+                    }
+                }
+            }
+#endif
             std::filesystem::path dotnetRootFs = m_Settings.DotNetRoot.empty()
                 ? std::filesystem::path(m_Settings.MochiSharpDirectory)
                 : std::filesystem::path(m_Settings.DotNetRoot);
@@ -235,8 +259,33 @@ namespace mochi
 
             const hostfxr_initialize_parameters *paramsPtr = m_Settings.DotNetRoot.empty() ? nullptr : &initParams;
             int status = s_CoreCLRFunctions.InitHostFXRForRuntimeConfig(runtimeConfigPath.c_str(), paramsPtr, &m_HostFXRContext);
-            MOCHI_VERIFY(status == StatusCode::Success || status == StatusCode::Success_HostAlreadyInitialized || status == StatusCode::Success_DifferentRuntimeProperties);
-            MOCHI_VERIFY(m_HostFXRContext != nullptr);
+            auto isSuccessStatus = [](int s)
+            {
+                return s == StatusCode::Success || s == StatusCode::Success_HostAlreadyInitialized || s == StatusCode::Success_DifferentRuntimeProperties;
+            };
+
+            if ((!isSuccessStatus(status) || m_HostFXRContext == nullptr) && s_CoreCLRFunctions.InitHostFXRForCommandLine != nullptr)
+            {
+                hostfxr_initialize_parameters cmdParams{};
+                cmdParams.size = sizeof(hostfxr_initialize_parameters);
+                cmdParams.host_path = hostPathFs.c_str();
+                std::filesystem::path cmdDotnetRootFs = dotnetRootFs;
+                cmdParams.dotnet_root = cmdDotnetRootFs.c_str();
+
+                const char_t *argv[] = { hostPathFs.c_str() };
+                status = s_CoreCLRFunctions.InitHostFXRForCommandLine(1, argv, &cmdParams, &m_HostFXRContext);
+            }
+
+            if (!isSuccessStatus(status) || m_HostFXRContext == nullptr)
+            {
+                if (m_Settings.MessageCallback)
+                {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "Failed to initialize HostFXR (status=0x%08x, context=%p)", static_cast<unsigned int>(status), static_cast<void *>(m_HostFXRContext));
+                    m_Settings.MessageCallback(buf, MessageLevel::Error);
+                }
+                return false;
+            }
 
             std::filesystem::path mochiSharplDirectoryPath = m_Settings.MochiSharpDirectory;
             s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("APP_CONTEXT_BASE_DIRECTORY"), mochiSharplDirectoryPath.c_str());
@@ -245,10 +294,52 @@ namespace mochi
             if (const char *nativeLibDir = std::getenv("IGNITE_NATIVE_LIB_DIR"); nativeLibDir && nativeLibDir[0] != '\0')
                 nativeSearchDirs = std::string(nativeLibDir) + ":" + nativeSearchDirs;
             s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("NATIVE_DLL_SEARCH_DIRECTORIES"), nativeSearchDirs.c_str());
+            s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("APP_PATHS"), mochiSharplDirectoryPath.c_str());
+
+            const char_t *tpaVal = nullptr;
+            if (s_CoreCLRFunctions.GetRuntimePropertyValue != nullptr)
+                s_CoreCLRFunctions.GetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("TRUSTED_PLATFORM_ASSEMBLIES"), &tpaVal);
+
+            std::string tpaStr = tpaVal ? tpaVal : "";
+            const std::string expectedCoreLib = (mochiSharplDirectoryPath / "System.Private.CoreLib.dll").string();
+            const bool hasExactCoreLib = tpaStr.find(expectedCoreLib) != std::string::npos;
+            if (m_Settings.MessageCallback)
+            {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "Android HostFXR TPA len=%zu hasExactCoreLib=%d appDir=%s", tpaStr.size(), hasExactCoreLib ? 1 : 0, mochiSharplDirectoryPath.c_str());
+                m_Settings.MessageCallback(buf, MessageLevel::Info);
+            }
+
+            if (tpaStr.empty() || !hasExactCoreLib)
+            {
+                std::string rebuiltTpa;
+                std::error_code ec;
+                for (const auto &entry : std::filesystem::directory_iterator(mochiSharplDirectoryPath, ec))
+                {
+                    if (!entry.is_regular_file(ec))
+                        continue;
+                    if (entry.path().extension() == ".dll")
+                    {
+                        if (!rebuiltTpa.empty())
+                            rebuiltTpa += ":";
+                        rebuiltTpa += entry.path().string();
+                    }
+                }
+                s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("TRUSTED_PLATFORM_ASSEMBLIES"), rebuiltTpa.c_str());
+            }
 #endif
 
             status = s_CoreCLRFunctions.GetRuntimeDelegate(m_HostFXRContext, hdt_load_assembly_and_get_function_pointer, (void **)&s_CoreCLRFunctions.GetManagedFunctionPtr);
-            MOCHI_VERIFY(status == StatusCode::Success);
+            if (status != StatusCode::Success || s_CoreCLRFunctions.GetManagedFunctionPtr == nullptr)
+            {
+                if (m_Settings.MessageCallback)
+                {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "Failed to get CoreCLR runtime delegate (status=0x%08x)", static_cast<unsigned int>(status));
+                    m_Settings.MessageCallback(buf, MessageLevel::Error);
+                }
+                return false;
+            }
         }
 
         using InitializeFn = void(*)(void(*)(String, MessageLevel), void(*)(String));
