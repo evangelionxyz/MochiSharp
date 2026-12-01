@@ -21,6 +21,16 @@ namespace mochi
         /// </summary>
         std::string MochiSharpDirectory;
 
+        /// <summary>
+        /// Optional explicit path to libhostfxr.so / hostfxr.dll (used on Android where nethost is unavailable)
+        /// </summary>
+        std::string HostFXRPath;
+
+        /// <summary>
+        /// Optional .NET root directory passed to hostfxr_initialize_for_runtime_config
+        /// </summary>
+        std::string DotNetRoot;
+
         MessageCallbackFn MessageCallback = nullptr;
         MessageLevel MessageFilter = MessageLevel::All;
 

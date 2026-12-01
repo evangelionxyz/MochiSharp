@@ -8,11 +8,14 @@
 #include "HostFXRErrorCodes.hpp"
 #include "MochiManagedFunctions.hpp"
 
+#ifndef __ANDROID__
 #include "nethost.h"
+#endif
 
 #ifdef MOCHI_PLATFORM_WINDOWS
 #   include <ShlObj_core.h>
 #else
+#   include <cstdlib>
 #   include <dlfcn.h>
 #endif
 
@@ -61,13 +64,13 @@ namespace mochi
     {
         MOCHI_VERIFY(!m_Initialized);
 
+        // Setup settings BEFORE LoadHostFXR so explicit HostFXRPath/DotNetRoot are available
+        m_Settings = std::move(InSettings);
+
         if (!LoadHostFXR())
         {
             return MochiSharpInitStatus::DotNetNotFound;
         }
-
-        // Setup settings
-        m_Settings = std::move(InSettings);
 
         if (!m_Settings.MessageCallback)
             m_Settings.MessageCallback = DefaultMessageCallback;
@@ -146,8 +149,21 @@ namespace mochi
     }
 #endif
 
-    static std::filesystem::path GetHostFXRPath()
+    static std::filesystem::path GetHostFXRPath(const std::string &InExplicitPath)
     {
+        std::error_code ec;
+        if (!InExplicitPath.empty() && std::filesystem::exists(InExplicitPath, ec))
+            return std::filesystem::path(InExplicitPath);
+
+#ifdef __ANDROID__
+        if (const char *nativeLibDir = std::getenv("IGNITE_NATIVE_LIB_DIR"); nativeLibDir && nativeLibDir[0] != '\0')
+        {
+            const std::filesystem::path candidate = std::filesystem::path(nativeLibDir) / MOCHI_HOSTFXR_NAME;
+            if (std::filesystem::exists(candidate, ec))
+                return candidate;
+        }
+        return std::filesystem::path(MOCHI_HOSTFXR_NAME);
+#else
         char_t buffer[PLATFORM_MAX_PATH];
         size_t bufferSize = sizeof(buffer) / sizeof(buffer[0]);
         int rc = get_hostfxr_path(buffer, &bufferSize, nullptr);
@@ -155,12 +171,13 @@ namespace mochi
             return "";
 
         return std::filesystem::path(buffer);
+#endif
     }
 
     bool HostInstance::LoadHostFXR() const
     {
         // Retrieve the file path to the CoreCLR library
-        auto hostfxrPath = GetHostFXRPath();
+        auto hostfxrPath = GetHostFXRPath(m_Settings.HostFXRPath);
 
         if (hostfxrPath.empty())
         {
@@ -207,12 +224,28 @@ namespace mochi
                 return false;
             }
 
-            int status = s_CoreCLRFunctions.InitHostFXRForRuntimeConfig(runtimeConfigPath.c_str(), nullptr, &m_HostFXRContext);
+            hostfxr_initialize_parameters initParams{};
+            initParams.size = sizeof(hostfxr_initialize_parameters);
+            std::filesystem::path hostPathFs = std::filesystem::path(m_Settings.MochiSharpDirectory) / "MochiSharp.Managed.dll";
+            std::filesystem::path dotnetRootFs = m_Settings.DotNetRoot.empty()
+                ? std::filesystem::path(m_Settings.MochiSharpDirectory)
+                : std::filesystem::path(m_Settings.DotNetRoot);
+            initParams.host_path = hostPathFs.c_str();
+            initParams.dotnet_root = dotnetRootFs.c_str();
+
+            const hostfxr_initialize_parameters *paramsPtr = m_Settings.DotNetRoot.empty() ? nullptr : &initParams;
+            int status = s_CoreCLRFunctions.InitHostFXRForRuntimeConfig(runtimeConfigPath.c_str(), paramsPtr, &m_HostFXRContext);
             MOCHI_VERIFY(status == StatusCode::Success || status == StatusCode::Success_HostAlreadyInitialized || status == StatusCode::Success_DifferentRuntimeProperties);
             MOCHI_VERIFY(m_HostFXRContext != nullptr);
 
             std::filesystem::path mochiSharplDirectoryPath = m_Settings.MochiSharpDirectory;
             s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("APP_CONTEXT_BASE_DIRECTORY"), mochiSharplDirectoryPath.c_str());
+#ifdef __ANDROID__
+            std::string nativeSearchDirs = mochiSharplDirectoryPath.string();
+            if (const char *nativeLibDir = std::getenv("IGNITE_NATIVE_LIB_DIR"); nativeLibDir && nativeLibDir[0] != '\0')
+                nativeSearchDirs = std::string(nativeLibDir) + ":" + nativeSearchDirs;
+            s_CoreCLRFunctions.SetRuntimePropertyValue(m_HostFXRContext, MOCHI_STR("NATIVE_DLL_SEARCH_DIRECTORIES"), nativeSearchDirs.c_str());
+#endif
 
             status = s_CoreCLRFunctions.GetRuntimeDelegate(m_HostFXRContext, hdt_load_assembly_and_get_function_pointer, (void **)&s_CoreCLRFunctions.GetManagedFunctionPtr);
             MOCHI_VERIFY(status == StatusCode::Success);
