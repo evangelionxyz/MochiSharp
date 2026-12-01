@@ -46,7 +46,7 @@ public static class AssemblyLoader
         foreach (var assembly in s_AssemblyLoadContext!.Assemblies)
         {
             int assemblyId = assembly.GetName().Name!.GetHashCode();
-            s_AssemblyCache[MOCHI_ALC_CACHE_ID].Add(assemblyId, assembly);
+            s_AssemblyCache[MOCHI_ALC_CACHE_ID][assemblyId] = assembly;
         }
     }
 
@@ -104,7 +104,7 @@ public static class AssemblyLoader
                 if (assembly.GetName().Name != assemblyName.Name)
                     continue;
 
-                s_AssemblyCache[alcId].Add(assemblyId, assembly);
+                s_AssemblyCache[alcId][assemblyId] = assembly;
                 return assembly;
             }
         }
@@ -267,6 +267,25 @@ public static class AssemblyLoader
                 return -1;
             }
 
+            try
+            {
+                var probedName = AssemblyName.GetAssemblyName(assemblyFilepath!);
+                if (probedName.Name != null)
+                {
+                    int probedId = probedName.Name.GetHashCode();
+                    if (s_AssemblyCache.TryGetValue(contextId, out var existingCache) && existingCache.ContainsKey(probedId))
+                    {
+                        ManagedHost.LogMessage($"Assembly '{probedName.Name}' already loaded in ALC {contextId}; returning cached id {probedId}.", MessageLevel.Trace);
+                        s_LastLoadStatus = AssemblyLoadStatus.Success;
+                        return probedId;
+                    }
+                }
+            }
+            catch
+            {
+                // Fall through to MemoryMappedFile / LoadFromStream so invalid assemblies report their normal status.
+            }
+
             Assembly? assembly = null;
 
             using (var file = MemoryMappedFile.CreateFromFile(assemblyFilepath!))
@@ -278,7 +297,7 @@ public static class AssemblyLoader
             ManagedHost.LogMessage($"Loading assembly '{assemblyFilepath}'", MessageLevel.Info);
             var assemblyName = assembly.GetName();
             int assemblyId = assemblyName.Name!.GetHashCode();
-            s_AssemblyCache[contextId].Add(assemblyId, assembly);
+            s_AssemblyCache[contextId][assemblyId] = assembly;
             s_LastLoadStatus = AssemblyLoadStatus.Success;
             return assemblyId;
         }
@@ -319,7 +338,7 @@ public static class AssemblyLoader
             ManagedHost.LogMessage($"Loading assembly '{assembly.FullName}'", MessageLevel.Info);
             var assemblyName = assembly.GetName();
             int assemblyId = assemblyName.Name!.GetHashCode();
-            s_AssemblyCache[InContextId].Add(assemblyId, assembly);
+            s_AssemblyCache[InContextId][assemblyId] = assembly;
             s_LastLoadStatus = AssemblyLoadStatus.Success;
             return assemblyId;
         }
